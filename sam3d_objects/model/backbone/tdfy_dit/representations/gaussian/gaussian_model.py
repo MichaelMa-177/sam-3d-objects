@@ -57,14 +57,15 @@ class Gaussian:
 
         self.rotation_activation = torch.nn.functional.normalize
 
+        # Use self.device instead of .cuda() for multi-GPU compatibility
         self.scale_bias = self.inverse_scaling_activation(
-            torch.tensor(self.scaling_bias)
-        ).cuda()
-        self.rots_bias = torch.zeros((4)).cuda()
+            torch.tensor(self.scaling_bias, device=self.device)
+        )
+        self.rots_bias = torch.zeros((4), device=self.device)
         self.rots_bias[0] = 1
         self.opacity_bias = self.inverse_opacity_activation(
-            torch.tensor(self.opacity_bias)
-        ).cuda()
+            torch.tensor(self.opacity_bias, device=self.device)
+        )
 
     @staticmethod
     def build_covariance_from_scaling_rotation(scaling, scaling_modifier, rotation):

@@ -3,6 +3,7 @@ import torch
 import numpy as np
 import open3d as o3d
 import trimesh
+from torch.utils.data import Dataset
 from pytorch3d.structures import Meshes
 from pytorch3d.transforms import quaternion_to_matrix, Transform3d, matrix_to_quaternion
 from sam3d_objects.data.dataset.tdfy.transforms_3d import compose_transform, decompose_transform
@@ -476,7 +477,7 @@ def downsample_sparse_structure(
 
     return unique_combined.int(), downsample_factor
 
-
+### Mesh Voxelization and Normalization Utilities ###
 def normalize_mesh_verts(verts):
     vmin = verts.min(axis=0)
     vmax = verts.max(axis=0)
@@ -862,3 +863,20 @@ def estimate_plane_area(mask):
 
     # Return ratio of bounding box area to total image area
     return bbox_area / total_area
+
+# [ACCELERATE 修改 2] 定义数据集，将 image 和 masks 结合
+class MaskInferenceDataset(Dataset):
+    def __init__(self, image, masks):
+        self.image = image
+        self.masks = masks
+
+    def __len__(self):
+        return len(self.masks)
+
+    def __getitem__(self, idx):
+        # image 保持不变，mask 随索引变化
+        return {
+            'image': self.image,  # Note: The image is replicated, but the data loader won't move it to GPU here.
+            'mask': self.masks[idx],
+            'mask_index': idx
+        }

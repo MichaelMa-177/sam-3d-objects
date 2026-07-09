@@ -14,9 +14,11 @@ class Dino(torch.nn.Module):
         repo_or_dir: str = "facebookresearch/dinov2",
         dino_model: str = "dinov2_vitb14",
         source: str = "github",
+        # 新增一个参数来接收本地权重路径，但为了快速修复，我们先硬编码。
+        # path_to_local_weights: Optional[str] = None,
         backbone_kwargs: Optional[Dict[str, Any]] = None,
         normalize_images: bool = True,
-        # for backward compatible
+        # for backward compatible #/data/mmw/test/sam-3d-objects/checkpoints/dino_checkpoints
         prenorm_features: bool = False,
         freeze_backbone: bool = True,
         prune_network: bool = False,  # False for backward compatible
@@ -24,21 +26,42 @@ class Dino(torch.nn.Module):
         super().__init__()
         if backbone_kwargs is None:
             backbone_kwargs = {}
-
+            
+        # 请根据您解压后的实际文件名替换 'dinov2_vitl14_reg_final.pth'    
+        LOCAL_WEIGHTS_PATH = "/home/ubuntu/data/mmw/sam-3d-objects/checkpoints/dino_checkpoints/dinov2_vitl14_reg4.pth"
+        #LOCAL_REPO_DIR = "/home/ubuntu/data/mmw/.cache/torch/hub/facebookresearch_dinov2_main"
+        LOCAL_REPO_DIR = "/home/ubuntu/data/mmw/dinov2"
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             
-            logger.info(f"Loading DINO model: {dino_model} from {repo_or_dir} (source: {source})")
+            # logger.info(f"Loading DINO model: {dino_model} from {repo_or_dir} (source: {source})")
+            logger.info(f"Loading DINO model: {dino_model} from {LOCAL_WEIGHTS_PATH} (source: local file)")
             if backbone_kwargs:
                 logger.info(f"DINO backbone kwargs: {backbone_kwargs}")
             
             self.backbone = torch.hub.load(
-                repo_or_dir=repo_or_dir,
+                repo_or_dir=LOCAL_REPO_DIR,
                 model=dino_model,
-                source=source,
+                source='local',
+                pretrained=False,
                 verbose=False,
                 **backbone_kwargs,
             )
+            try:
+                logger.info(f"Attempting OFFLINE weight load from: {LOCAL_WEIGHTS_PATH}")
+                state_dict = torch.load(LOCAL_WEIGHTS_PATH, map_location='cpu')
+                # DINOv2 权重文件可能包含 'state_dict' 键，需要判断
+                if 'state_dict' in state_dict:
+                    state_dict = state_dict['state_dict']
+                
+                self.backbone.load_state_dict(state_dict)
+                logger.info("Successfully loaded DINO weights from local file.")
+                
+            except Exception as e:
+                logger.error(f"Failed to load DINO weights from local path {LOCAL_WEIGHTS_PATH}: {e}")
+                # 如果本地加载失败，可以根据需求选择是否继续（但通常会重新尝试在线下载）
+                raise RuntimeError(f"Failed to load DINO weights locally.")
+            
             
             # Log model properties after loading
             logger.info(f"Loaded DINO model - type: {type(self.backbone)}, "

@@ -1,6 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 import os
-
+import open3d as o3d
 # not ideal to put that here
 os.environ["CUDA_HOME"] = os.environ["CONDA_PREFIX"]
 os.environ["LIDRA_SKIP_INIT"] = "true"
@@ -12,6 +12,8 @@ from PIL import Image
 from omegaconf import OmegaConf, DictConfig, ListConfig
 from hydra.utils import instantiate, get_method
 import torch
+import cv2
+import json
 import math
 import utils3d
 import shutil
@@ -19,19 +21,20 @@ import subprocess
 import seaborn as sns
 from PIL import Image
 import numpy as np
-import gradio as gr
+# import gradio as gr
 import matplotlib.pyplot as plt
 from copy import deepcopy
 from kaolin.visualize import IpyTurntableVisualizer
 from kaolin.render.camera import Camera, CameraExtrinsics, PinholeIntrinsics
 import builtins
 from pytorch3d.transforms import quaternion_multiply, quaternion_invert
+from torchvision.transforms import ToTensor
 
 import sam3d_objects  # REMARK(Pierre) : do not remove this import
 from sam3d_objects.pipeline.inference_pipeline_pointmap import InferencePipelinePointMap
 from sam3d_objects.model.backbone.tdfy_dit.utils import render_utils
-
 from sam3d_objects.utils.visualization import SceneVisualizer
+
 
 __all__ = ["Inference"]
 
@@ -82,12 +85,15 @@ BLACKLIST_FILTERS = [
 class Inference:
     # public facing inference API
     # only put publicly exposed arguments here
-    def __init__(self, config_file: str, compile: bool = False):
+    def __init__(self, config_file: str, compile: bool = False, decoder_device: str = None):
         # load inference pipeline
         config = OmegaConf.load(config_file)
         config.rendering_engine = "pytorch3d"  # overwrite to disable nvdiffrast
         config.compile_model = compile
         config.workspace_dir = os.path.dirname(config_file)
+        # Set decoder_device for dual-GPU support (decoders on separate GPU to avoid OOM)
+        if decoder_device is not None:
+            config.decoder_device = decoder_device
         check_hydra_safety(config, WHITELIST_FILTERS, BLACKLIST_FILTERS)
         self._pipeline: InferencePipelinePointMap = instantiate(config)
 
@@ -106,6 +112,9 @@ class Inference:
         pointmap=None,
     ) -> dict:
         image = self.merge_mask_to_rgba(image, mask)
+        # 显式清理一下显存，防止上一次运行的残留
+        torch.cuda.empty_cache()
+
         return self._pipeline.run(
             image,
             None,
@@ -118,7 +127,6 @@ class Inference:
             stage1_inference_steps=None,
             pointmap=pointmap,
         )
-
 
 def _yaw_pitch_r_fov_to_extrinsics_intrinsics(yaws, pitchs, rs, fovs):
     is_list = isinstance(yaws, list)
@@ -243,10 +251,11 @@ def normalized_gaussian(scene_gs, in_place=False, outlier_percentile=None):
             1.0 - outlier_percentile,
             dim=0,
         )
-
+    # 原始中心移到原点
     center = (lower_bound_xyz + upper_bound_xyz) / 2
     norm_xyz = norm_xyz - center
     scene_gs.from_xyz(norm_xyz)
+    
     scene_gs.mininum_kernel_size /= inv_scale.item()
     scene_gs.from_scaling(norm_scale)
     return scene_gs
@@ -412,3 +421,93 @@ def interactive_visualizer(ply_path):
             label="3D Scene",
         )
     demo.launch(share=True)
+
+# 计算ply模型的尺寸
+def get_ply_scale(ply_path):
+    pcd = o3d.io.read_point_cloud(ply_path)
+    pts = np.asarray(pcd.points)
+
+    min_vals = pts.min(axis=0)
+    max_vals = pts.max(axis=0)
+
+    scale = max_vals - min_vals
+
+    print("模型最小坐标:", min_vals)
+    print("模型最大坐标:", max_vals)
+    print("模型尺寸 (X, Y, Z):", scale)
+    print("长宽高分别是：")
+    print(f"X方向: {scale[0]}")
+    print(f"Y方向: {scale[1]}")
+    print(f"Z方向: {scale[2]}")
+
+# # 通过深度图 + mask + 相机内参 计算模型的真实尺寸
+# def compute_realobject_size(
+#     depth_path: str,
+#     mask_path: str,
+#     intrinsics_json: str,
+#     depth_scale_default=0.001,
+#     percentile_clip=2
+# ):
+#     """
+#     通过深度图 + mask + 相机内参 计算单位化模型的真实尺度缩放系数。
+#     返回: scale_factor, real_extent_vec, unit_extent_vec
+#     """
+
+#     # -------------------------
+#     # 1. 读取深度图 & mask
+#     # -------------------------
+#     depth_raw = cv2.imread(depth_path, cv2.IMREAD_UNCHANGED).astype(np.float32)
+#     mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+#     mask = (mask > 128).astype(np.float32)
+
+#     h, w = depth_raw.shape
+
+#     # -------------------------
+#     # 2. 读取相机内参
+#     # -------------------------
+#     with open(intrinsics_json, "r") as f:
+#         intr = json.load(f)
+
+#     fx = intr["fx"]
+#     fy = intr["fy"]
+#     cx = intr["cx"]
+#     cy = intr["cy"]
+#     depth_scale = intr.get("depth_scale", depth_scale_default)
+
+#     # -------------------------
+#     # 3. 深度图转为米并裁剪物体区域
+#     # -------------------------
+#     depth_m = depth_raw * depth_scale
+#     depth_m = depth_m * mask  # 非物体区域置零
+
+#     # 取有效深度
+#     valid = depth_m > 0
+#     if valid.sum() < 20:
+#         raise ValueError("物体有效点太少,mask 或深度图可能错误")
+
+#     # -------------------------
+#     # 4. 深度 + 内参 → 真实尺度点云
+#     # -------------------------
+#     us, vs = np.meshgrid(np.arange(w), np.arange(h))
+#     us = us[valid]
+#     vs = vs[valid]
+#     Z = depth_m[valid]
+
+#     X = (us - cx) * Z / fx
+#     Y = (vs - cy) * Z / fy
+
+#     pts_real = np.stack([X, Y, Z], axis=-1)
+
+#     # -------------------------
+#     # 5. 去噪：用百分位裁剪点云范围
+#     # -------------------------
+#     lower = percentile_clip
+#     upper = 100 - percentile_clip
+#     min_vals = np.percentile(pts_real, lower, axis=0)
+#     max_vals = np.percentile(pts_real, upper, axis=0)
+
+#     real_extent_vec = max_vals - min_vals
+#     real_size = real_extent_vec.max()
+
+#     print(f"[真实物体尺寸] (米): {real_extent_vec}")
+#     return real_extent_vec

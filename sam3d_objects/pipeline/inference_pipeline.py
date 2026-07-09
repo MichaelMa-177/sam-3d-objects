@@ -6,7 +6,7 @@ import torch
 from loguru import logger
 from functools import wraps
 from torch.utils._pytree import tree_map_only
-
+# from scale_factor import compute_scale_factor
 
 def set_attention_backend():
     if torch.cuda.is_available():
@@ -47,7 +47,6 @@ from sam3d_objects.model.backbone.tdfy_dit.modules import sparse as sp
 from sam3d_objects.model.backbone.tdfy_dit.utils import postprocessing_utils
 from safetensors.torch import load_file
 
-
 class InferencePipeline:
     def __init__(
         self,
@@ -70,6 +69,7 @@ class InferencePipeline:
         pad_size=1.0,
         version="v0",
         device="cuda",
+        decoder_device=None,  # 解码器专用设备(GPU 1),用于分担显存压力
         ss_preprocessor=preprocess_utils.get_default_preprocessor(),
         slat_preprocessor=preprocess_utils.get_default_preprocessor(),
         ss_condition_input_mapping=["image"],
@@ -94,6 +94,10 @@ class InferencePipeline:
     ):
         self.rendering_engine = rendering_engine
         self.device = torch.device(device)
+        # 解码器设备:如果指定了decoder_device则使用,否则与主设备相同
+        self.decoder_device = torch.device(decoder_device) if decoder_device else self.device
+        logger.info(f"Primary device: {self.device}, Decoder device: {self.decoder_device}")
+        ### 是否需要把self.device = torch.device(device) accelerator.device
         self.compile_model = compile_model
         logger.info(f"self.device: {self.device}")
         logger.info(f"CUDA_VISIBLE_DEVICES: {os.environ.get('CUDA_VISIBLE_DEVICES', None)}")
@@ -286,7 +290,7 @@ class InferencePipeline:
                 state_dict_fn=state_dict_fn,
             )
         model = model.to(device)
-
+        ### model = accelerator.prepare(model) 
         return model
 
     def init_pose_decoder(self, ss_generator_config_path, pose_decoder_name):
@@ -368,24 +372,32 @@ class InferencePipeline:
         if slat_decoder_gs_config_path is None:
             return None
         else:
+            # Gaussian decoder也加载到decoder_device
+            logger.info(f"[Multi-GPU] Initializing slat_decoder_gs on {self.decoder_device}")
             return self.instantiate_and_load_from_pretrained(
                 OmegaConf.load(
                     os.path.join(self.workspace_dir, slat_decoder_gs_config_path)
                 ),
                 os.path.join(self.workspace_dir, slat_decoder_gs_ckpt_path),
-                device=self.device,
+                device=self.decoder_device,  # 使用decoder_device
                 state_dict_key=None,
             )
 
     def init_slat_decoder_mesh(
         self, slat_decoder_mesh_config_path, slat_decoder_mesh_ckpt_path
     ):
+        # 加载配置并注入device参数,使mesh_extractor在decoder_device上创建
+        config = OmegaConf.load(
+            os.path.join(self.workspace_dir, slat_decoder_mesh_config_path)
+        )
+        # 在配置中设置device,这样SLatMeshDecoder.__init__会使用这个device
+        # SparseFeatures2Mesh的construct_dense_grid会在这个device上分配~1GB内存
+        OmegaConf.update(config, "device", str(self.decoder_device), merge=True)
+        logger.info(f"[Multi-GPU] Initializing slat_decoder_mesh on {self.decoder_device}")
         return self.instantiate_and_load_from_pretrained(
-            OmegaConf.load(
-                os.path.join(self.workspace_dir, slat_decoder_mesh_config_path)
-            ),
+            config,
             os.path.join(self.workspace_dir, slat_decoder_mesh_ckpt_path),
-            device=self.device,
+            device=self.decoder_device,  # 模型权重也加载到decoder_device
             state_dict_key=None,
         )
 
@@ -521,6 +533,11 @@ class InferencePipeline:
             outputs = self.decode_slat(
                 slat, self.decode_formats if decode_formats is None else decode_formats
             )
+            # # ⭐ 应用缩放系数在这里
+            # if "mesh" in outputs and scale_factor is not None:
+            #     mesh = outputs["mesh"][0]
+            #     # 直接缩放网格顶点
+            #     mesh.scale(scale_factor, center=mesh.get_center())
             outputs = self.postprocess_slat_output(
                 outputs, with_mesh_postprocess, with_texture_baking, use_vertex_color
             )
@@ -586,6 +603,53 @@ class InferencePipeline:
         image = np.array(image)
         return image
 
+    def _transfer_sparse_tensor_to_device(self, slat: sp.SparseTensor, target_device: torch.device) -> sp.SparseTensor:
+        """
+        Transfer SparseTensor to target device, properly clearing spconv internal caches.
+        
+        spconv's SparseConvTensor has internal caches (indice_dict, grid, voxel_num) that are
+        device-bound. Simply using .to() or replace() preserves these stale caches, causing
+        illegal memory access when running convolutions on the new device.
+        
+        This method creates a completely fresh SparseTensor on the target device.
+        """
+        from spconv.pytorch import SparseConvTensor
+        
+        # Extract and transfer raw data to target device
+        feats = slat.feats.to(target_device)
+        coords = slat.coords.to(target_device)
+        
+        # Calculate spatial shape from coords
+        spatial_shape = list(coords.max(0)[0] + 1)[1:]
+        batch_size = slat.shape[0]
+        
+        # Create fresh SparseConvTensor WITHOUT any cached state
+        # Key: grid=None, voxel_num=None, indice_dict={} (empty)
+        # IMPORTANT: Must be created within the target device context for spconv
+        with torch.cuda.device(target_device):
+            fresh_data = SparseConvTensor(
+                features=feats.reshape(feats.shape[0], -1),
+                indices=coords,
+                spatial_shape=spatial_shape,
+                batch_size=batch_size,
+                grid=None,      # Force recomputation
+                voxel_num=None, # Force recomputation
+                indice_dict={}, # CRITICAL: Empty cache to avoid device mismatch
+            )
+        # Preserve original feature shape (spconv flattens internally)
+        fresh_data._features = feats
+        
+        # Create new SparseTensor wrapper
+        new_slat = sp.SparseTensor(
+            data=fresh_data,
+            shape=slat.shape,
+            layout=slat.layout,
+            scale=slat._scale if hasattr(slat, '_scale') else (1, 1, 1),
+            spatial_cache={},  # Clear spatial cache too
+        )
+        
+        return new_slat
+
     def decode_slat(
         self,
         slat: sp.SparseTensor,
@@ -603,13 +667,25 @@ class InferencePipeline:
         """
         logger.info("Decoding sparse latent...")
         ret = {}
+        
+        # 如果decoder在不同设备上,需要转移SparseTensor并清空spconv缓存
+        if self.decoder_device != self.device:
+            logger.info(f"[Multi-GPU] Transferring SparseTensor from {self.device} to {self.decoder_device}")
+            slat_decoder = self._transfer_sparse_tensor_to_device(slat, self.decoder_device)
+            logger.info(f"[Multi-GPU] SparseTensor transferred: feats on {slat_decoder.feats.device}, coords on {slat_decoder.coords.device}")
+        else:
+            slat_decoder = slat
+        
         with torch.no_grad():
-            if "mesh" in formats:
-                ret["mesh"] = self.models["slat_decoder_mesh"](slat)
-            if "gaussian" in formats:
-                ret["gaussian"] = self.models["slat_decoder_gs"](slat)
-            if "gaussian_4" in formats:
-                ret["gaussian_4"] = self.models["slat_decoder_gs_4"](slat)
+            # CRITICAL: spconv requires the correct CUDA device context to run
+            # Even if tensors are on the right device, spconv uses current_device() for allocator
+            with torch.cuda.device(self.decoder_device):
+                if "mesh" in formats:
+                    ret["mesh"] = self.models["slat_decoder_mesh"](slat_decoder)
+                if "gaussian" in formats:
+                    ret["gaussian"] = self.models["slat_decoder_gs"](slat_decoder)
+                if "gaussian_4" in formats:
+                    ret["gaussian_4"] = self.models["slat_decoder_gs_4"](slat_decoder)
         # if "radiance_field" in formats:
         #     ret["radiance_field"] = self.models["slat_decoder_rf"](slat)
         return ret
@@ -628,6 +704,8 @@ class InferencePipeline:
         condition_kwargs = {
             k: v for k, v in input_dict.items() if k not in input_mapping
         }
+        if 'image' in input_dict:
+            condition_kwargs['image'] = input_dict['image']
         logger.info("Running condition embedder ...")
         embedded_cond, condition_args, condition_kwargs = self.embed_condition(
             condition_embedder, *condition_args, **condition_kwargs

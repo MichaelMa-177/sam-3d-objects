@@ -104,10 +104,12 @@ def render(
     # Backend-specific rasterization setup and execution
     if backend == "inria":
         kernel_size = pipe.kernel_size
+        # Use the same device as the Gaussian's xyz tensor for consistency
+        gs_device = pc.get_xyz.device
         subpixel_offset = torch.zeros(
             (int(viewpoint_camera.image_height), int(viewpoint_camera.image_width), 2),
             dtype=torch.float32,
-            device="cuda",
+            device=gs_device,
         )
 
         # Set up rasterization configuration
@@ -117,7 +119,7 @@ def render(
         # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
         screenspace_points = (
             torch.zeros_like(
-                pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda"
+                pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device=gs_device
             )
             + 0
         )
@@ -261,16 +263,20 @@ class GaussianRenderer:
         far = self.rendering_options["far"]
         ssaa = self.rendering_options["ssaa"]
 
+        # Use the Gaussian's device for bg_color to ensure device consistency
+        gs_device = gausssian.get_xyz.device
         if self.rendering_options["bg_color"] == "random":
-            self.bg_color = torch.zeros(3, dtype=torch.float32, device="cuda")
+            self.bg_color = torch.zeros(3, dtype=torch.float32, device=gs_device)
             if np.random.rand() < 0.5:
                 self.bg_color += 1
         else:
             self.bg_color = torch.tensor(
-                self.rendering_options["bg_color"], dtype=torch.float32, device="cuda"
+                self.rendering_options["bg_color"], dtype=torch.float32, device=gs_device
             )
 
-        view = extrinsics
+        # Ensure camera matrices are on the same device as the Gaussian
+        view = extrinsics.to(gs_device)
+        intrinsics = intrinsics.to(gs_device)
         perspective = intrinsics_to_projection(intrinsics, near, far)
         camera = torch.inverse(view)[:3, 3]
         focalx = intrinsics[0, 0]

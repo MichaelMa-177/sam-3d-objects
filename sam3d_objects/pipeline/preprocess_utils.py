@@ -15,7 +15,6 @@ from sam3d_objects.data.dataset.tdfy.img_and_mask_transforms import (
     crop_around_mask_with_padding,
 )
 
-
 def get_default_preprocessor():
     preprocessor = PreProcessor()
     img_transform = Compose(
@@ -37,5 +36,4 @@ def get_default_preprocessor():
     preprocessor.img_transform = img_transform
     preprocessor.mask_transform = mask_transform
     preprocessor.img_mask_joint_transform = img_mask_joint_transform
-
     return preprocessor
