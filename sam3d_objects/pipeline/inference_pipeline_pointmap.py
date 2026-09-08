@@ -379,15 +379,20 @@ class InferencePipelinePointMap(InferencePipeline):
                 # return ss_return_dict
 
             coords = ss_return_dict["coords"]
+            if self.low_vram:
+                self._load_low_vram_stage2()
             slat = self.sample_slat(
                 slat_input_dict,
                 coords,
                 inference_steps=stage2_inference_steps,
                 use_distillation=use_stage2_distillation,
             )
-            outputs = self.decode_slat(
-                slat, self.decode_formats if decode_formats is None else decode_formats
-            )
+            formats = self.decode_formats if decode_formats is None else decode_formats
+            if self.low_vram:
+                self._load_low_vram_decoders(formats)
+            outputs = self.decode_slat(slat, formats)
+            if self.low_vram:
+                self._release_low_vram_models(("slat_decoder_mesh",))
             outputs = self.postprocess_slat_output(
                 outputs, with_mesh_postprocess, with_texture_baking, use_vertex_color
             )

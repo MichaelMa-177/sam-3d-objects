@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 import os
+import gc
 
 from tqdm import tqdm
 import torch
@@ -9,8 +10,7 @@ from torch.utils._pytree import tree_map_only
 # from scale_factor import compute_scale_factor
 
 def set_attention_backend():
-    if torch.cuda.is_available():
-        gpu_name = torch.cuda.get_device_name(0)
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
 
     logger.info(f"GPU name is {gpu_name}")
     if "A100" in gpu_name or "H100" in gpu_name or "H200" in gpu_name:
@@ -89,6 +89,7 @@ class InferencePipeline:
         rendering_engine: str = "nvdiffrast",  # nvdiffrast OR pytorch3d,
         shape_model_dtype=None,
         compile_model=False,
+        low_vram=False,
         slat_mean=SLAT_MEAN,
         slat_std=SLAT_STD,
     ):
@@ -99,9 +100,11 @@ class InferencePipeline:
         logger.info(f"Primary device: {self.device}, Decoder device: {self.decoder_device}")
         ### 是否需要把self.device = torch.device(device) accelerator.device
         self.compile_model = compile_model
+        self.low_vram = low_vram
         logger.info(f"self.device: {self.device}")
         logger.info(f"CUDA_VISIBLE_DEVICES: {os.environ.get('CUDA_VISIBLE_DEVICES', None)}")
-        logger.info(f"Actually using GPU: {torch.cuda.current_device()}")
+        if torch.cuda.is_available():
+            logger.info(f"Actually using GPU: {torch.cuda.current_device()}")
         with self.device:
             self.decode_formats = decode_formats
             self.pad_size = pad_size
@@ -133,61 +136,69 @@ class InferencePipeline:
             self.slat_preprocessor = slat_preprocessor
     
             logger.info("Loading model weights...")
-
-            ss_generator = self.init_ss_generator(
-                ss_generator_config_path, ss_generator_ckpt_path
-            )
-            slat_generator = self.init_slat_generator(
-                slat_generator_config_path, slat_generator_ckpt_path
-            )
-            ss_decoder = self.init_ss_decoder(
-                ss_decoder_config_path, ss_decoder_ckpt_path
-            )
-            ss_encoder = self.init_ss_encoder(
-                ss_encoder_config_path, ss_encoder_ckpt_path
-            )
-            slat_decoder_gs = self.init_slat_decoder_gs(
-                slat_decoder_gs_config_path, slat_decoder_gs_ckpt_path
-            )
-            slat_decoder_gs_4 = self.init_slat_decoder_gs(
-                slat_decoder_gs_4_config_path, slat_decoder_gs_4_ckpt_path
-            )
-            slat_decoder_mesh = self.init_slat_decoder_mesh(
-                slat_decoder_mesh_config_path, slat_decoder_mesh_ckpt_path
-            )
-
-            # Load conditioner embedder so that we only load it once
-            ss_condition_embedder = self.init_ss_condition_embedder(
-                ss_generator_config_path, ss_generator_ckpt_path
-            )
-            slat_condition_embedder = self.init_slat_condition_embedder(
-                slat_generator_config_path, slat_generator_ckpt_path
-            )
-
-            self.condition_embedders = {
-                "ss_condition_embedder": ss_condition_embedder,
-                "slat_condition_embedder": slat_condition_embedder,
+            self._lazy_paths = {
+                "ss_generator": (ss_generator_config_path, ss_generator_ckpt_path),
+                "slat_generator": (slat_generator_config_path, slat_generator_ckpt_path),
+                "ss_decoder": (ss_decoder_config_path, ss_decoder_ckpt_path),
+                "ss_encoder": (ss_encoder_config_path, ss_encoder_ckpt_path),
+                "slat_decoder_gs": (slat_decoder_gs_config_path, slat_decoder_gs_ckpt_path),
+                "slat_decoder_gs_4": (slat_decoder_gs_4_config_path, slat_decoder_gs_4_ckpt_path),
+                "slat_decoder_mesh": (slat_decoder_mesh_config_path, slat_decoder_mesh_ckpt_path),
             }
+            self.models = torch.nn.ModuleDict()
+            self.condition_embedders = {}
 
-            # override generator and condition embedder setting
-            self.override_ss_generator_cfg_config(
-                ss_generator,
-                cfg_strength=ss_cfg_strength,
-                inference_steps=ss_inference_steps,
-                rescale_t=ss_rescale_t,
-                cfg_interval=ss_cfg_interval,
-                cfg_strength_pm=ss_cfg_strength_pm,
-            )
-            self.override_slat_generator_cfg_config(
-                slat_generator,
-                cfg_strength=slat_cfg_strength,
-                inference_steps=slat_inference_steps,
-                rescale_t=slat_rescale_t,
-                cfg_interval=slat_cfg_interval,
-            )
-
-            self.models = torch.nn.ModuleDict(
-                {
+            if self.low_vram:
+                if set(self.decode_formats) - {"mesh"}:
+                    raise ValueError("low_vram currently supports decode_formats=['mesh'] only")
+                logger.info("Low-VRAM mode: loading only sparse-structure stage")
+                self._load_low_vram_stage1()
+            else:
+                ss_generator = self.init_ss_generator(
+                    ss_generator_config_path, ss_generator_ckpt_path
+                )
+                slat_generator = self.init_slat_generator(
+                    slat_generator_config_path, slat_generator_ckpt_path
+                )
+                ss_decoder = self.init_ss_decoder(
+                    ss_decoder_config_path, ss_decoder_ckpt_path
+                )
+                ss_encoder = self.init_ss_encoder(
+                    ss_encoder_config_path, ss_encoder_ckpt_path
+                )
+                slat_decoder_gs = self.init_slat_decoder_gs(
+                    slat_decoder_gs_config_path, slat_decoder_gs_ckpt_path
+                )
+                slat_decoder_gs_4 = self.init_slat_decoder_gs(
+                    slat_decoder_gs_4_config_path, slat_decoder_gs_4_ckpt_path
+                )
+                slat_decoder_mesh = self.init_slat_decoder_mesh(
+                    slat_decoder_mesh_config_path, slat_decoder_mesh_ckpt_path
+                )
+                self.condition_embedders = {
+                    "ss_condition_embedder": self.init_ss_condition_embedder(
+                        ss_generator_config_path, ss_generator_ckpt_path
+                    ),
+                    "slat_condition_embedder": self.init_slat_condition_embedder(
+                        slat_generator_config_path, slat_generator_ckpt_path
+                    ),
+                }
+                self.override_ss_generator_cfg_config(
+                    ss_generator,
+                    cfg_strength=ss_cfg_strength,
+                    inference_steps=ss_inference_steps,
+                    rescale_t=ss_rescale_t,
+                    cfg_interval=ss_cfg_interval,
+                    cfg_strength_pm=ss_cfg_strength_pm,
+                )
+                self.override_slat_generator_cfg_config(
+                    slat_generator,
+                    cfg_strength=slat_cfg_strength,
+                    inference_steps=slat_inference_steps,
+                    rescale_t=slat_rescale_t,
+                    cfg_interval=slat_cfg_interval,
+                )
+                for name, model in {
                     "ss_generator": ss_generator,
                     "slat_generator": slat_generator,
                     "ss_encoder": ss_encoder,
@@ -195,8 +206,9 @@ class InferencePipeline:
                     "slat_decoder_gs": slat_decoder_gs,
                     "slat_decoder_gs_4": slat_decoder_gs_4,
                     "slat_decoder_mesh": slat_decoder_mesh,
-                }
-            )
+                }.items():
+                    if model is not None:
+                        self.models[name] = model
             logger.info("Loading model weights completed!")
 
             if self.compile_model:
@@ -205,6 +217,74 @@ class InferencePipeline:
                 logger.info("Model compilation completed!")
             self.slat_mean = torch.tensor(slat_mean)
             self.slat_std = torch.tensor(slat_std)
+
+    @staticmethod
+    def _share_frozen_dino_backbones(condition_embedder):
+        """Share identical frozen DINO backbones used for RGB and mask tokens."""
+        module_list = getattr(condition_embedder, "module_list", None)
+        if module_list is None or len(module_list) < 2:
+            return
+        first = module_list[0]
+        for module in module_list[1:]:
+            if type(module) is type(first) and hasattr(first, "backbone"):
+                module.backbone = first.backbone
+
+    def _release_low_vram_models(self, model_names=(), condition_names=()):
+        for name in model_names:
+            if name in self.models:
+                del self.models[name]
+        for name in condition_names:
+            self.condition_embedders.pop(name, None)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def _load_low_vram_stage1(self):
+        config_path, ckpt_path = self._lazy_paths["ss_generator"]
+        generator = self.init_ss_generator(config_path, ckpt_path)
+        decoder = self.init_ss_decoder(*self._lazy_paths["ss_decoder"])
+        condition = self.init_ss_condition_embedder(config_path, ckpt_path)
+        self._share_frozen_dino_backbones(condition)
+        self.override_ss_generator_cfg_config(
+            generator,
+            cfg_strength=self.ss_cfg_strength,
+            inference_steps=self.ss_inference_steps,
+            rescale_t=self.ss_rescale_t,
+            cfg_interval=self.ss_cfg_interval,
+            cfg_strength_pm=self.ss_cfg_strength_pm,
+        )
+        self.models["ss_generator"] = generator
+        self.models["ss_decoder"] = decoder
+        self.condition_embedders["ss_condition_embedder"] = condition
+
+    def _load_low_vram_stage2(self):
+        logger.info("Low-VRAM mode: releasing stage 1 and loading stage 2")
+        self._release_low_vram_models(
+            ("ss_generator", "ss_decoder"), ("ss_condition_embedder",)
+        )
+        config_path, ckpt_path = self._lazy_paths["slat_generator"]
+        generator = self.init_slat_generator(config_path, ckpt_path)
+        condition = self.init_slat_condition_embedder(config_path, ckpt_path)
+        self._share_frozen_dino_backbones(condition)
+        self.override_slat_generator_cfg_config(
+            generator,
+            cfg_strength=self.slat_cfg_strength,
+            inference_steps=self.slat_inference_steps,
+            rescale_t=self.slat_rescale_t,
+            cfg_interval=self.slat_cfg_interval,
+        )
+        self.models["slat_generator"] = generator
+        self.condition_embedders["slat_condition_embedder"] = condition
+
+    def _load_low_vram_decoders(self, formats):
+        logger.info("Low-VRAM mode: releasing stage 2 and loading mesh decoder")
+        self._release_low_vram_models(
+            ("slat_generator",), ("slat_condition_embedder",)
+        )
+        if "mesh" in formats:
+            self.models["slat_decoder_mesh"] = self.init_slat_decoder_mesh(
+                *self._lazy_paths["slat_decoder_mesh"]
+            )
 
     def _compile(self):
         torch._dynamo.config.cache_size_limit = 64
@@ -555,7 +635,7 @@ class InferencePipeline:
         logger.info(
             f"Postprocessing mesh with option with_mesh_postprocess {with_mesh_postprocess}, with_texture_baking {with_texture_baking}..."
         )
-        if "mesh" in outputs:
+        if "mesh" in outputs and "gaussian" in outputs:
             glb = postprocessing_utils.to_glb(
                 outputs["gaussian"][0],
                 outputs["mesh"][0],

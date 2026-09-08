@@ -85,12 +85,29 @@ BLACKLIST_FILTERS = [
 class Inference:
     # public facing inference API
     # only put publicly exposed arguments here
-    def __init__(self, config_file: str, compile: bool = False, decoder_device: str = None):
+    def __init__(
+        self,
+        config_file: str,
+        compile: bool = False,
+        decoder_device: str = None,
+        low_vram: bool = False,
+        mesh_only: bool = False,
+        use_depth_model: bool = True,
+    ):
         # load inference pipeline
         config = OmegaConf.load(config_file)
         config.rendering_engine = "pytorch3d"  # overwrite to disable nvdiffrast
         config.compile_model = compile
         config.workspace_dir = os.path.dirname(config_file)
+        config.low_vram = low_vram
+        if mesh_only:
+            config.decode_formats = ["mesh"]
+            config.slat_decoder_gs_config_path = None
+            config.slat_decoder_gs_ckpt_path = None
+            config.slat_decoder_gs_4_config_path = None
+            config.slat_decoder_gs_4_ckpt_path = None
+        if not use_depth_model:
+            config.depth_model = None
         # Set decoder_device for dual-GPU support (decoders on separate GPU to avoid OOM)
         if decoder_device is not None:
             config.decoder_device = decoder_device
@@ -110,11 +127,16 @@ class Inference:
         mask: Optional[Union[None, Image.Image, np.ndarray]],
         seed: Optional[int] = None,
         pointmap=None,
+        stage1_inference_steps: Optional[int] = None,
+        stage2_inference_steps: Optional[int] = None,
+        use_stage1_distillation: bool = False,
+        use_stage2_distillation: bool = False,
     ) -> dict:
         image = self.merge_mask_to_rgba(image, mask)
         # 显式清理一下显存，防止上一次运行的残留
         torch.cuda.empty_cache()
 
+        mesh_only = self._pipeline.decode_formats == ["mesh"]
         return self._pipeline.run(
             image,
             None,
@@ -122,10 +144,14 @@ class Inference:
             stage1_only=False,
             with_mesh_postprocess=False,
             with_texture_baking=False,
-            with_layout_postprocess=True,
+            with_layout_postprocess=not mesh_only,
             use_vertex_color=True,
-            stage1_inference_steps=None,
+            stage1_inference_steps=stage1_inference_steps,
+            stage2_inference_steps=stage2_inference_steps,
+            use_stage1_distillation=use_stage1_distillation,
+            use_stage2_distillation=use_stage2_distillation,
             pointmap=pointmap,
+            decode_formats=self._pipeline.decode_formats,
         )
 
 def _yaw_pitch_r_fov_to_extrinsics_intrinsics(yaws, pitchs, rs, fovs):
